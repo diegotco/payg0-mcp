@@ -31,6 +31,10 @@ that a recipient exists and validate whether a payment would be approved. You
 can also cancel one of the user's PENDING payments (the funds return to their
 balance); confirm with the user before doing so.
 
+Payments go to a Payg0 @nickname or an email address, never to a phone
+number. If the user gives a phone number, ask for the person's nickname or
+email instead.
+
 To send money, use send_payment: it does not move money. It returns a link
 where the user confirms the payment with their PIN on payg0.io. Show them the
 link, then use check_payment_status to find out whether they confirmed it.
@@ -39,6 +43,11 @@ NEVER ask for the user's PIN in the chat: it is only entered on payg0.io.
 When reporting balances, use `available_balance` as the money the user can
 send; `held_balance` is reserved by pending payments.
 """
+
+RECIPIENT_HELP = (
+    "Recipient's Payg0 nickname (@carlos) or email address. "
+    "Payg0 does not send to phone numbers: ask the user for the nickname or the email."
+)
 
 # Tools that only read from an external system.
 READ_ONLY = ToolAnnotations(
@@ -110,7 +119,7 @@ async def lookup_user(
     ctx: Context,
     query: Annotated[
         str,
-        Field(min_length=1, max_length=255, description="Recipient's nickname (@carlos) or email."),
+        Field(min_length=1, max_length=255, description=RECIPIENT_HELP),
     ],
 ) -> dict[str, Any]:
     """Checks whether a recipient exists on Payg0 before sending them money."""
@@ -124,7 +133,7 @@ Amount = Annotated[
 ]
 Recipient = Annotated[
     str,
-    Field(min_length=1, max_length=255, description="Recipient's nickname (@carlos) or email."),
+    Field(min_length=1, max_length=255, description=RECIPIENT_HELP),
 ]
 
 
@@ -191,6 +200,8 @@ async def send_payment(
     It does NOT move money: it returns a link (`confirm_url`) that you must show
     the user. The link expires in 10 minutes. Never ask for the PIN in the chat.
     Then use check_payment_status to find out whether they confirmed it.
+    A nickname that no Payg0 account has is refused right away and no link is
+    created; ask the user to check the nickname or use an email address.
     """
     key = client.resolve_api_key(ctx.headers)
     body: dict[str, Any] = {"recipient": recipient, "amount": str(amount)}

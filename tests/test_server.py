@@ -242,3 +242,24 @@ async def test_get_history_rejects_out_of_range_limit(payg0_api, monkeypatch):
 
     assert result.is_error
     assert calls == []
+
+
+async def test_recipient_not_found_shows_payg0_message(payg0_api):
+    """A 404 with an object detail surfaces its message, not the raw object."""
+    _, responses = payg0_api
+    responses["/api/v1/payments/intents"] = httpx.Response(404, json={"detail": {
+        "error_code": "RECIPIENT_NOT_FOUND",
+        "message": "Payg0 sends only to a @nickname or an email address, not to phone numbers.",
+    }})
+
+    with pytest.raises(ToolError) as exc:
+        await client.request("POST", "/payments/intents", VALID_KEY, json={})
+    assert str(exc.value) == "Payg0 sends only to a @nickname or an email address, not to phone numbers."
+
+
+async def test_recipient_fields_say_no_phone_numbers():
+    async with Client(mcp) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    for name in ("send_payment", "validate_payment"):
+        assert "phone numbers" in tools[name].input_schema["properties"]["recipient"]["description"]
+    assert "phone numbers" in tools["lookup_user"].input_schema["properties"]["query"]["description"]
