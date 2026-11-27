@@ -42,7 +42,7 @@ The link expires in 10 minutes, and each request executes at most once.
 | `get_transaction` | Details of a transaction by ID | No |
 | `lookup_user` | Checks whether a recipient exists (by nickname or email) | No |
 | `validate_payment` | Checks balance and limits for a payment without executing it | No |
-| `send_payment` | Prepares a payment and returns the link to confirm it with your PIN | Creates a request; moves no money |
+| `send_payment` | Prepares a payment to a nickname or email (not a phone number) and returns the link to confirm it with your PIN; an unknown nickname is refused before any link | Creates a request; moves no money |
 | `check_payment_status` | Tells whether you confirmed, declined, or let a payment expire | No |
 | `cancel_payment` | Cancels a pending payment you sent; the money returns to your balance | Yes |
 

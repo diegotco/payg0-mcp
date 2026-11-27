@@ -68,7 +68,10 @@ def _error_message(response: httpx.Response) -> str:
     if status == 401:
         return "The API key is invalid or has been revoked. Create a new one at payg0.io."
     if status == 404:
-        return detail or "The requested resource was not found."
+        # e.g. {"error_code": "RECIPIENT_NOT_FOUND", "message": ...}
+        if isinstance(detail, dict) and isinstance(detail.get("message"), str):
+            return detail["message"]
+        return detail if isinstance(detail, str) and detail else "The requested resource was not found."
     if status == 429:
         return "Too many requests. Wait a minute before trying again."
     if status >= 500:
