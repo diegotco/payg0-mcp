@@ -16,6 +16,13 @@ payg0.io**.
 
 The link expires in 10 minutes, and each request executes at most once.
 
+Each `send_payment` call carries its own `Idempotency-Key`. If the connection
+fails or Payg0 answers with a server error, the server retries once with the
+same key, and Payg0 returns the first result instead of creating a second
+request. Errors like a limit or an unknown recipient are never retried. If the
+result is still unknown, the agent gets the key and can call `send_payment`
+again with it (`idempotency_key`) to find out without creating it twice.
+
 ## Security
 
 - **Your PIN never passes through the agent.** It is only entered on payg0.io,
