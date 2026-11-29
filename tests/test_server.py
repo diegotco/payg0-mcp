@@ -263,3 +263,199 @@ async def test_recipient_fields_say_no_phone_numbers():
     for name in ("send_payment", "validate_payment"):
         assert "phone numbers" in tools[name].input_schema["properties"]["recipient"]["description"]
     assert "phone numbers" in tools["lookup_user"].input_schema["properties"]["query"]["description"]
+
+
+# ─── Idempotency-Key and the single retry ────────────────────────────────────
+
+INTENT = {
+    "id": "3f1c1b9e-0000-4000-8000-000000000000",
+    "status": "AWAITING_CONFIRMATION",
+    "confirm_url": "https://api.payg0.io/confirm-payment/3f1c1b9e-0000-4000-8000-000000000000",
+}
+PAYMENT = {"recipient": "@carlos", "amount": "250.00"}
+
+
+@pytest.fixture
+def scripted_api(monkeypatch):
+    """
+    The simulated Payg0 API answers with the given outcomes in order (a
+    response, or an exception the network would raise) and records every
+    request. The retry runs without waiting.
+    """
+    calls: list[httpx.Request] = []
+    outcomes: list[httpx.Response | Exception] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    real_client = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx, "AsyncClient",
+        lambda **kw: real_client(transport=httpx.MockTransport(handler), **kw),
+    )
+    monkeypatch.setattr(client, "RETRY_DELAY", 0)
+    monkeypatch.setenv("PAYG0_API_KEY", VALID_KEY)
+    return calls, outcomes
+
+
+def keys(calls: list[httpx.Request]) -> list[str]:
+    return [call.headers.get("Idempotency-Key") for call in calls]
+
+
+@pytest.mark.parametrize("first", [
+    httpx.ConnectError("connection refused"),
+    httpx.ReadTimeout("timed out"),
+    httpx.Response(502, text="Bad Gateway"),
+    httpx.Response(503, json={"detail": "x"}),
+])
+async def test_retry_reuses_the_same_key(scripted_api, first):
+    """A network failure or a 5xx is retried once, with the same key and body."""
+    calls, outcomes = scripted_api
+    outcomes += [first, httpx.Response(201, json=INTENT)]
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", PAYMENT)
+
+    assert not result.is_error
+    assert result.structured_content["id"] == INTENT["id"]
+    assert len(calls) == 2
+    assert keys(calls)[0] and keys(calls)[0] == keys(calls)[1]
+    assert calls[0].content == calls[1].content
+
+
+async def test_two_payments_get_different_keys(scripted_api):
+    calls, outcomes = scripted_api
+    outcomes += [httpx.Response(201, json=INTENT), httpx.Response(201, json=INTENT)]
+
+    async with Client(mcp) as c:
+        await c.call_tool("send_payment", PAYMENT)
+        await c.call_tool("send_payment", PAYMENT)
+
+    assert len(calls) == 2
+    assert all(keys(calls)) and keys(calls)[0] != keys(calls)[1]
+
+
+async def test_the_agent_can_pass_the_key_back(scripted_api):
+    """An agent that retries the whole tool call sends the key it was given."""
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(201, json=INTENT))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", {**PAYMENT, "idempotency_key": "agent-key-1"})
+
+    assert not result.is_error
+    assert keys(calls) == ["agent-key-1"]
+
+
+@pytest.mark.parametrize("bad_key", ["", "has space", "x" * 256, "ñ"])
+async def test_an_invalid_key_never_reaches_payg0(scripted_api, bad_key):
+    calls, _ = scripted_api
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", {**PAYMENT, "idempotency_key": bad_key})
+
+    assert result.is_error
+    assert calls == []
+
+
+@pytest.mark.parametrize("status,detail", [
+    (400, {"error_code": "IDEMPOTENCY_KEY_INVALID", "message": "Invalid Idempotency-Key."}),
+    (401, "Invalid API key"),
+    (403, "Developer mode is off"),
+    (404, {"error_code": "RECIPIENT_NOT_FOUND", "message": "No Payg0 account has that nickname."}),
+    (409, {"error_code": "IDEMPOTENCY_KEY_IN_PROGRESS", "message": "Still running."}),
+    (422, {"error_code": "LIMIT_SINGLE_TX", "message": "Exceeds your per-transaction limit."}),
+    (429, "Too many requests"),
+])
+async def test_a_4xx_is_never_retried(scripted_api, status, detail):
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(status, json={"detail": detail}))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", PAYMENT)
+
+    assert result.is_error
+    assert len(calls) == 1
+
+
+async def test_in_progress_tells_the_agent_to_wait_and_reuse_the_key(scripted_api):
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(409, json={"detail": {
+        "error_code": "IDEMPOTENCY_KEY_IN_PROGRESS",
+        "message": "A request with this Idempotency-Key is still running. Retry in a few seconds.",
+    }}))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", {**PAYMENT, "idempotency_key": "agent-key-2"})
+
+    message = result.content[0].text
+    assert "still processing" in message
+    assert "Do not create a new one" in message
+    assert '"agent-key-2"' in message
+    assert len(calls) == 1
+
+
+async def test_a_reused_key_tells_the_agent_to_start_a_new_payment(scripted_api):
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(422, json={"detail": {
+        "error_code": "IDEMPOTENCY_KEY_REUSED",
+        "message": "This Idempotency-Key was already used with a different request.",
+    }}))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", {**PAYMENT, "idempotency_key": "agent-key-3"})
+
+    message = result.content[0].text
+    assert "already used for a different payment request" in message
+    assert "nothing was created" in message
+    assert "without idempotency_key" in message
+    assert len(calls) == 1
+
+
+async def test_a_limit_422_shows_payg0_message(scripted_api):
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(422, json={"detail": {
+        "error_code": "LIMIT_SINGLE_TX", "message": "Exceeds your per-transaction limit.",
+    }}))
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", PAYMENT)
+
+    assert result.content[0].text.endswith(": Exceeds your per-transaction limit.")
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("failure,expected", [
+    (httpx.ReadTimeout("timed out"), "took too long"),
+    (httpx.ConnectError("connection refused"), "Could not connect"),
+    (httpx.Response(503, json={"detail": "x"}), "unavailable"),
+])
+async def test_after_two_failures_the_agent_gets_the_key(scripted_api, failure, expected):
+    """Only one retry; then the agent learns how to find out without paying twice."""
+    calls, outcomes = scripted_api
+    outcomes += [failure, failure]
+
+    async with Client(mcp) as c:
+        result = await c.call_tool("send_payment", PAYMENT)
+
+    message = result.content[0].text
+    assert result.is_error
+    assert len(calls) == 2
+    assert expected in message
+    assert f'idempotency_key "{keys(calls)[0]}"' in message
+    assert VALID_KEY not in message
+
+
+async def test_reads_are_not_retried_and_send_no_key(scripted_api):
+    calls, outcomes = scripted_api
+    outcomes.append(httpx.Response(503, json={"detail": "x"}))
+
+    with pytest.raises(ToolError, match="unavailable"):
+        await client.request("GET", "/wallet/balance", VALID_KEY)
+
+    assert len(calls) == 1
+    assert keys(calls) == [None]

@@ -7,6 +7,7 @@ that validates it. The server never stores or logs the key.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from collections.abc import Mapping
@@ -23,6 +24,8 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 API_URL = os.environ.get("PAYG0_API_URL", "https://api.payg0.io").rstrip("/") + "/api/v1"
 TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 KEY_PREFIX = "pyg0_"
+IDEMPOTENCY_HEADER = "Idempotency-Key"
+RETRY_DELAY = 1.0  # seconds before the single retry
 
 
 def resolve_api_key(headers: Mapping[str, str] | None) -> str:
@@ -57,7 +60,17 @@ def resolve_api_key(headers: Mapping[str, str] | None) -> str:
     return key
 
 
-def _error_message(response: httpx.Response) -> str:
+def _retry_hint(idempotency_key: str | None) -> str:
+    """For a payment whose result is unknown: how to retry it without creating it twice."""
+    if idempotency_key is None:
+        return ""
+    return (
+        " The payment request may or may not have been created. To find out without creating it"
+        f' twice, call send_payment again with the same details and idempotency_key "{idempotency_key}".'
+    )
+
+
+def _error_message(response: httpx.Response, idempotency_key: str | None = None) -> str:
     """Turns API errors into clear messages for the agent."""
     try:
         detail = response.json().get("detail")
@@ -65,6 +78,18 @@ def _error_message(response: httpx.Response) -> str:
         detail = None
 
     status = response.status_code
+    code = detail.get("error_code") if isinstance(detail, dict) else None
+    if code == "IDEMPOTENCY_KEY_IN_PROGRESS":
+        return (
+            "Payg0 is still processing this payment request. Do not create a new one: wait a few"
+            " seconds, then call send_payment again with the same details and idempotency_key"
+            f' "{idempotency_key}" to get its result.'
+        )
+    if code == "IDEMPOTENCY_KEY_REUSED":
+        return (
+            "This idempotency_key was already used for a different payment request, so nothing was"
+            " created. For a new payment, call send_payment without idempotency_key."
+        )
     if status == 401:
         return "The API key is invalid or has been revoked. Create a new one at payg0.io."
     if status == 404:
@@ -75,7 +100,7 @@ def _error_message(response: httpx.Response) -> str:
     if status == 429:
         return "Too many requests. Wait a minute before trying again."
     if status >= 500:
-        return "Payg0 is unavailable right now. Try again later."
+        return "Payg0 is unavailable right now. Try again later." + _retry_hint(idempotency_key)
     if isinstance(detail, str):
         return detail
     # Limit errors arrive as an object: {"error_code": ..., "message": ...}
@@ -91,25 +116,42 @@ async def request(
     *,
     params: dict[str, Any] | None = None,
     json: dict[str, Any] | None = None,
+    idempotency_key: str | None = None,
 ) -> Any:
-    """Calls the Payg0 API and returns the JSON body, or raises ToolError."""
+    """
+    Calls the Payg0 API and returns the JSON body, or raises ToolError.
+
+    With an idempotency_key, the request carries it as the Idempotency-Key
+    header and is retried once, with the same key, after a timeout, a
+    connection error or a 5xx. Payg0 answers a repeat with the first request's
+    result, so a retry never creates a second payment. A 4xx is never retried.
+    """
     clean_params = {k: v for k, v in (params or {}).items() if v is not None}
-    try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.request(
-                method,
-                f"{API_URL}{path}",
-                headers={"X-API-Key": api_key, "User-Agent": "payg0-mcp"},
-                params=clean_params,
-                json=json,
-            )
-    # `from None` avoids chaining the httpx exception, which carries the
-    # request (including the X-API-Key header) and could end up in logs.
-    except httpx.TimeoutException:
-        raise ToolError("Payg0 took too long to respond. Try again.") from None
-    except httpx.HTTPError:
-        raise ToolError("Could not connect to Payg0. Try again later.") from None
+    headers = {"X-API-Key": api_key, "User-Agent": "payg0-mcp"}
+    if idempotency_key is not None:
+        headers[IDEMPOTENCY_HEADER] = idempotency_key
+    attempts = 2 if idempotency_key is not None else 1
+
+    for attempt in range(1, attempts + 1):
+        last = attempt == attempts
+        try:
+            async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+                response = await client.request(
+                    method, f"{API_URL}{path}", headers=headers, params=clean_params, json=json,
+                )
+        # `from None` avoids chaining the httpx exception, which carries the
+        # request (including the X-API-Key header) and could end up in logs.
+        except httpx.TimeoutException:
+            if last:
+                raise ToolError("Payg0 took too long to respond. Try again." + _retry_hint(idempotency_key)) from None
+        except httpx.HTTPError:
+            if last:
+                raise ToolError("Could not connect to Payg0. Try again later." + _retry_hint(idempotency_key)) from None
+        else:
+            if response.status_code < 500 or last:
+                break
+        await asyncio.sleep(RETRY_DELAY)
 
     if response.is_error:
-        raise ToolError(_error_message(response))
+        raise ToolError(_error_message(response, idempotency_key))
     return response.json()

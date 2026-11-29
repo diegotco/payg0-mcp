@@ -194,6 +194,18 @@ async def send_payment(
     recipient: Recipient,
     amount: Amount,
     description: Annotated[str | None, Field(max_length=500, description="Payment description (optional).")] = None,
+    idempotency_key: Annotated[
+        str | None,
+        Field(
+            min_length=1,
+            max_length=255,
+            pattern=r"^[\x21-\x7e]+$",
+            description=(
+                "Omit it for a new payment. Only to retry a send_payment call whose result you did not "
+                "get: pass the idempotency_key that call's error message gave you, with the same details."
+            ),
+        ),
+    ] = None,
 ) -> dict[str, Any]:
     """
     Prepares a payment that the user must confirm with their PIN on payg0.io.
@@ -202,12 +214,18 @@ async def send_payment(
     Then use check_payment_status to find out whether they confirmed it.
     A nickname that no Payg0 account has is refused right away and no link is
     created; ask the user to check the nickname or use an email address.
+    Each call is sent with its own idempotency key. A failed connection or a
+    server error is retried once with that key, so one call never creates two
+    requests.
     """
     key = client.resolve_api_key(ctx.headers)
     body: dict[str, Any] = {"recipient": recipient, "amount": str(amount)}
     if description:
         body["description"] = description
-    intent = await client.request("POST", "/payments/intents", key, json=body)
+    intent = await client.request(
+        "POST", "/payments/intents", key, json=body,
+        idempotency_key=idempotency_key or str(uuid.uuid4()),
+    )
     intent["next_step"] = (
         "Show confirm_url to the user and ask them to open it and confirm with their PIN. "
         "No money has moved."
