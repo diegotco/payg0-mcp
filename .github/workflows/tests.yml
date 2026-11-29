@@ -1,0 +1,29 @@
+# Runs the test suite on every push and pull request. No secrets, no network
+# access to Payg0 (the tests mock the API), no deploy.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version-file: .python-version
+          cache: pip
+      # Not `pip install -e .`: setuptools refuses this flat layout
+      # (payg0_mcp/ and assets/ at the top level).
+      - name: Install
+        run: pip install -r requirements.txt "pytest>=8" "pytest-asyncio>=0.23"
+      - name: Run tests
+        run: python -m pytest -q
