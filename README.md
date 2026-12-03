@@ -22,6 +22,13 @@ same key, and Payg0 returns the first result instead of creating a second
 request. Errors like a limit or an unknown recipient are never retried. If the
 result is still unknown, the agent gets the key and can call `send_payment`
 again with it (`idempotency_key`) to find out without creating it twice.
+`cancel_payment` works the same way, with a key per call; if its result is
+still unknown, the agent is told to check the payment with `get_transaction`.
+
+The server calls Payg0's API v2 (`https://api.payg0.io/api/v2`): amounts travel
+as strings with 2 decimals both ways (`"250.00"`), and every call that moves
+money or creates a payment request carries an `Idempotency-Key`. Tool inputs
+are the same as before; the tools return Payg0's JSON as it comes.
 
 ## Security
 
