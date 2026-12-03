@@ -131,6 +131,14 @@ Amount = Annotated[
     Decimal,
     Field(gt=0, max_digits=12, decimal_places=2, description="Amount in MXN, at most 2 decimal places."),
 ]
+
+
+def _amount_text(amount: Decimal) -> str:
+    """The amount as API v2 takes it: digits with 2 decimals, never exponent
+    notation (an agent's 1e2 arrives as Decimal("1E+2"), which str() keeps)."""
+    return f"{amount:.2f}"
+
+
 Recipient = Annotated[
     str,
     Field(min_length=1, max_length=255, description=RECIPIENT_HELP),
@@ -151,7 +159,7 @@ async def validate_payment(
     key = client.resolve_api_key(ctx.headers)
     return await client.request(
         "POST", "/payments/validate", key,
-        json={"recipient": recipient, "amount": str(amount)},
+        json={"recipient": recipient, "amount": _amount_text(amount)},
     )
 
 
@@ -175,7 +183,13 @@ async def cancel_payment(
     """
     tx_id = _parse_transaction_id(transaction_id)
     key = client.resolve_api_key(ctx.headers)
-    return await client.request("POST", f"/payments/{tx_id}/cancel", key)
+    # API v2 requires an Idempotency-Key: one per call, reused only for the
+    # single retry after a timeout, a connection error or a 5xx, so a retry
+    # returns the first result instead of failing because it is already cancelled.
+    return await client.request(
+        "POST", f"/payments/{tx_id}/cancel", key,
+        idempotency_key=str(uuid.uuid4()), kind=client.CANCEL,
+    )
 
 
 @mcp.tool(
@@ -219,7 +233,7 @@ async def send_payment(
     requests.
     """
     key = client.resolve_api_key(ctx.headers)
-    body: dict[str, Any] = {"recipient": recipient, "amount": str(amount)}
+    body: dict[str, Any] = {"recipient": recipient, "amount": _amount_text(amount)}
     if description:
         body["description"] = description
     intent = await client.request(

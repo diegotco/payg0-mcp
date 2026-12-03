@@ -21,7 +21,10 @@ from mcp.server.mcpserver.exceptions import ToolError
 # the server logs.
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
-API_URL = os.environ.get("PAYG0_API_URL", "https://api.payg0.io").rstrip("/") + "/api/v1"
+# API v2: amounts are strings in and out, and Idempotency-Key is required on
+# the calls that move money or create a payment request (send_payment and
+# cancel_payment send one on every call). v1 is deprecated (Sunset 2027-03-01).
+API_URL = os.environ.get("PAYG0_API_URL", "https://api.payg0.io").rstrip("/") + "/api/v2"
 TIMEOUT = httpx.Timeout(15.0, connect=5.0)
 KEY_PREFIX = "pyg0_"
 IDEMPOTENCY_HEADER = "Idempotency-Key"
@@ -60,17 +63,27 @@ def resolve_api_key(headers: Mapping[str, str] | None) -> str:
     return key
 
 
-def _retry_hint(idempotency_key: str | None) -> str:
-    """For a payment whose result is unknown: how to retry it without creating it twice."""
+# What an idempotent call does: "payment" (send_payment, which the agent can
+# repeat with the key) or "cancel" (cancel_payment, checked with get_transaction).
+PAYMENT, CANCEL = "payment", "cancel"
+
+
+def _retry_hint(idempotency_key: str | None, kind: str = PAYMENT) -> str:
+    """For a call whose result is unknown: how to find out without doing it twice."""
     if idempotency_key is None:
         return ""
+    if kind == CANCEL:
+        return (
+            " The cancellation may or may not have gone through. Call get_transaction with this"
+            " transaction_id to see whether it is CANCELLED before trying again."
+        )
     return (
         " The payment request may or may not have been created. To find out without creating it"
         f' twice, call send_payment again with the same details and idempotency_key "{idempotency_key}".'
     )
 
 
-def _error_message(response: httpx.Response, idempotency_key: str | None = None) -> str:
+def _error_message(response: httpx.Response, idempotency_key: str | None = None, kind: str = PAYMENT) -> str:
     """Turns API errors into clear messages for the agent."""
     try:
         detail = response.json().get("detail")
@@ -79,6 +92,11 @@ def _error_message(response: httpx.Response, idempotency_key: str | None = None)
 
     status = response.status_code
     code = detail.get("error_code") if isinstance(detail, dict) else None
+    if code == "IDEMPOTENCY_KEY_IN_PROGRESS" and kind == CANCEL:
+        return (
+            "Payg0 is still processing this cancellation. Wait a few seconds, then call"
+            " get_transaction with this transaction_id to see whether it is CANCELLED."
+        )
     if code == "IDEMPOTENCY_KEY_IN_PROGRESS":
         return (
             "Payg0 is still processing this payment request. Do not create a new one: wait a few"
@@ -100,7 +118,7 @@ def _error_message(response: httpx.Response, idempotency_key: str | None = None)
     if status == 429:
         return "Too many requests. Wait a minute before trying again."
     if status >= 500:
-        return "Payg0 is unavailable right now. Try again later." + _retry_hint(idempotency_key)
+        return "Payg0 is unavailable right now. Try again later." + _retry_hint(idempotency_key, kind)
     if isinstance(detail, str):
         return detail
     # Limit errors arrive as an object: {"error_code": ..., "message": ...}
@@ -117,6 +135,7 @@ async def request(
     params: dict[str, Any] | None = None,
     json: dict[str, Any] | None = None,
     idempotency_key: str | None = None,
+    kind: str = PAYMENT,
 ) -> Any:
     """
     Calls the Payg0 API and returns the JSON body, or raises ToolError.
@@ -124,7 +143,9 @@ async def request(
     With an idempotency_key, the request carries it as the Idempotency-Key
     header and is retried once, with the same key, after a timeout, a
     connection error or a 5xx. Payg0 answers a repeat with the first request's
-    result, so a retry never creates a second payment. A 4xx is never retried.
+    result, so a retry never creates a second payment or cancels twice. A 4xx
+    is never retried. `kind` (PAYMENT or CANCEL) picks what the error messages
+    tell the agent to do when the result is unknown.
     """
     clean_params = {k: v for k, v in (params or {}).items() if v is not None}
     headers = {"X-API-Key": api_key, "User-Agent": "payg0-mcp"}
@@ -143,15 +164,17 @@ async def request(
         # request (including the X-API-Key header) and could end up in logs.
         except httpx.TimeoutException:
             if last:
-                raise ToolError("Payg0 took too long to respond. Try again." + _retry_hint(idempotency_key)) from None
+                raise ToolError("Payg0 took too long to respond. Try again."
+                                + _retry_hint(idempotency_key, kind)) from None
         except httpx.HTTPError:
             if last:
-                raise ToolError("Could not connect to Payg0. Try again later." + _retry_hint(idempotency_key)) from None
+                raise ToolError("Could not connect to Payg0. Try again later."
+                                + _retry_hint(idempotency_key, kind)) from None
         else:
             if response.status_code < 500 or last:
                 break
         await asyncio.sleep(RETRY_DELAY)
 
     if response.is_error:
-        raise ToolError(_error_message(response, idempotency_key))
+        raise ToolError(_error_message(response, idempotency_key, kind))
     return response.json()

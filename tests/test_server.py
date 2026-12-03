@@ -69,7 +69,7 @@ def payg0_api(monkeypatch):
 
 async def test_request_forwards_key_as_header(payg0_api):
     calls, responses = payg0_api
-    responses["/api/v1/wallet/balance"] = httpx.Response(200, json={"balance": "100.00"})
+    responses["/api/v2/wallet/balance"] = httpx.Response(200, json={"balance": "100.00"})
 
     result = await client.request("GET", "/wallet/balance", VALID_KEY)
 
@@ -87,7 +87,7 @@ async def test_request_forwards_key_as_header(payg0_api):
 ])
 async def test_api_errors_become_clear_messages(payg0_api, status, expected):
     _, responses = payg0_api
-    responses["/api/v1/wallet/balance"] = httpx.Response(status, json={"detail": "x"})
+    responses["/api/v2/wallet/balance"] = httpx.Response(status, json={"detail": "x"})
 
     with pytest.raises(ToolError, match=expected):
         await client.request("GET", "/wallet/balance", VALID_KEY)
@@ -95,7 +95,7 @@ async def test_api_errors_become_clear_messages(payg0_api, status, expected):
 
 async def test_none_params_are_not_sent(payg0_api):
     calls, responses = payg0_api
-    responses["/api/v1/payments/history"] = httpx.Response(200, json={"transactions": []})
+    responses["/api/v2/payments/history"] = httpx.Response(200, json={"transactions": []})
 
     await client.request("GET", "/payments/history", VALID_KEY, params={"status": None, "page": 1})
 
@@ -176,7 +176,7 @@ async def test_ids_cannot_alter_the_path(payg0_api, monkeypatch, tool, param, ba
 async def test_send_payment_only_creates_a_confirmation_request(payg0_api, monkeypatch):
     """send_payment never calls /payments/send: it only creates a request to confirm."""
     calls, responses = payg0_api
-    responses["/api/v1/payments/intents"] = httpx.Response(201, json={
+    responses["/api/v2/payments/intents"] = httpx.Response(201, json={
         "id": "3f1c1b9e-0000-4000-8000-000000000000",
         "status": "AWAITING_CONFIRMATION",
         "confirm_url": "https://api.payg0.io/confirm-payment/3f1c1b9e-0000-4000-8000-000000000000",
@@ -189,7 +189,7 @@ async def test_send_payment_only_creates_a_confirmation_request(payg0_api, monke
         )
 
     assert not result.is_error
-    assert [call.url.path for call in calls] == ["/api/v1/payments/intents"]
+    assert [call.url.path for call in calls] == ["/api/v2/payments/intents"]
     assert json.loads(calls[0].content) == {"recipient": "@carlos", "amount": "250.00", "description": "Dinner"}
     data = result.structured_content
     assert data["confirm_url"].endswith("/confirm-payment/3f1c1b9e-0000-4000-8000-000000000000")
@@ -199,7 +199,7 @@ async def test_send_payment_only_creates_a_confirmation_request(payg0_api, monke
 async def test_validate_payment_sends_amount_as_exact_string(payg0_api, monkeypatch):
     """The amount travels as a string so floats cannot lose precision."""
     calls, responses = payg0_api
-    responses["/api/v1/payments/validate"] = httpx.Response(200, json={"valid": True})
+    responses["/api/v2/payments/validate"] = httpx.Response(200, json={"valid": True})
     monkeypatch.setenv("PAYG0_API_KEY", VALID_KEY)
 
     async with Client(mcp) as c:
@@ -225,7 +225,7 @@ async def test_invalid_amounts_never_reach_payg0(payg0_api, monkeypatch, amount)
 async def test_limit_errors_show_payg0_message(payg0_api):
     """Payg0 limit errors arrive as an object; their message is surfaced."""
     _, responses = payg0_api
-    responses["/api/v1/payments/send"] = httpx.Response(
+    responses["/api/v2/payments/send"] = httpx.Response(
         422, json={"detail": {"error_code": "LIMIT_SINGLE_TX", "message": "Exceeds your per-transaction limit."}},
     )
 
@@ -247,7 +247,7 @@ async def test_get_history_rejects_out_of_range_limit(payg0_api, monkeypatch):
 async def test_recipient_not_found_shows_payg0_message(payg0_api):
     """A 404 with an object detail surfaces its message, not the raw object."""
     _, responses = payg0_api
-    responses["/api/v1/payments/intents"] = httpx.Response(404, json={"detail": {
+    responses["/api/v2/payments/intents"] = httpx.Response(404, json={"detail": {
         "error_code": "RECIPIENT_NOT_FOUND",
         "message": "Payg0 sends only to a @nickname or an email address, not to phone numbers.",
     }})
